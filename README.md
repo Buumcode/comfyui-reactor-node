@@ -60,7 +60,7 @@
 - MaskHelper node 2x speed up - not perfect yet but 1.5x-2x faster then before
 - ComfyUI native ProgressBar for different steps
 - ORIGINAL_IMAGE output for main nodes
-- Different fixes and improvements (https://github.com/Gourieff/ComfyUI-ReActor/issues/25 fix; no tmp file for NSFW detector; NSFW detector little speed up)
+- Different fixes and improvements
 
 ### 0.6.0
 
