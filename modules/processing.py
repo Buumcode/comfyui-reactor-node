@@ -5,6 +5,8 @@ class Processing:
         self.width = init_imgs[0].width
         self.height = init_imgs[0].height
         self.extra_generation_params = {}
+        self.bbox = []
+        self.swapped_indexes = []
 
 
 class ProcessingImg2Img(Processing):
