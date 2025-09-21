@@ -17,7 +17,7 @@ from scipy import stats
 from insightface.app.common import Face
 from segment_anything import sam_model_registry
 
-from modules.processing import StableDiffusionProcessingImg2Img
+from modules.processing import ProcessingImg2Img
 from modules.shared import state
 # from comfy_extras.chainner_models import model_loading
 import comfy.model_management as model_management
@@ -104,8 +104,6 @@ def get_restorers():
             "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/facerestore_models/GFPGANv1.4.pth",
             "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/facerestore_models/codeformer-v0.1.0.pth",
             "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/facerestore_models/GPEN-BFR-512.onnx",
-            "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/facerestore_models/GPEN-BFR-1024.onnx",
-            "https://huggingface.co/datasets/Gourieff/ReActor/resolve/main/models/facerestore_models/GPEN-BFR-2048.onnx",
         ]
         for model_url in fr_urls:
             model_name = os.path.basename(model_url)
@@ -170,16 +168,34 @@ class reactor:
         self.interpolation = "Bicubic"
         self.boost_model_visibility = 1
         self.boost_cf_weight = 0.5
+        self.last_swapped_bboxes = None
+        # self.last_swapped_indices = None
+        self.restore_swapped_only = True
 
     def restore_face(
-            self,
-            input_image,
-            face_restore_model,
-            face_restore_visibility,
-            codeformer_weight,
-            facedetection,
-        ):
+        self,
+        input_image,
+        face_restore_model,
+        face_restore_visibility,
+        codeformer_weight,
+        facedetection,
+    ):
 
+        # локальная функция IoU
+        def _iou(b1, b2):
+            xA = max(b1[0], b2[0])
+            yA = max(b1[1], b2[1])
+            xB = min(b1[2], b2[2])
+            yB = min(b1[3], b2[3])
+            interW = max(0.0, xB - xA)
+            interH = max(0.0, yB - yA)
+            interArea = interW * interH
+            if interArea == 0:
+                return 0.0
+            boxAArea = max(1.0, (b1[2]-b1[0]) * (b1[3]-b1[1]))
+            boxBArea = max(1.0, (b2[2]-b2[0]) * (b2[3]-b2[1]))
+            return interArea / float(boxAArea + boxBArea - interArea)
+        
         result = input_image
 
         if face_restore_model != "none" and not model_management.processing_interrupted():
@@ -187,7 +203,7 @@ class reactor:
             global FACE_SIZE, FACE_HELPER
 
             self.face_helper = FACE_HELPER
-            
+
             faceSize = 512
             if "1024" in face_restore_model.lower():
                 faceSize = 1024
@@ -224,7 +240,7 @@ class reactor:
                 sd = comfy.utils.load_torch_file(model_path, safe_load=True)
                 facerestore_model = model_loading.load_state_dict(sd).eval()
                 facerestore_model.to(device)
-            
+
             if faceSize != FACE_SIZE or self.face_helper is None:
                 self.face_helper = FaceRestoreHelper(1, face_size=faceSize, crop_ratio=(1, 1), det_model=facedetection, save_ext='png', use_parse=True, device=device)
                 FACE_SIZE = faceSize
@@ -236,7 +252,7 @@ class reactor:
             total_images = image_np.shape[0]
 
             out_images = []
-
+            
             pbar = progress_bar(total_images)
 
             for i in range(total_images):
@@ -255,52 +271,96 @@ class reactor:
                 self.face_helper.read_image(cur_image_np)
                 self.face_helper.get_face_landmarks_5(only_center_face=False, resize=640, eye_dist_threshold=5)
                 self.face_helper.align_warp_face()
+                
+                # restored_face = None
+                restored_faces = []
+                
+                # берем сохранённые bbox из swap (или None)
+                swapped_bboxes = getattr(self, "last_swapped_bboxes", None)
+                # флаги, чтобы одно сохранённое bbox не совпало с несколькими лицами
+                used_swapped = [False] * len(swapped_bboxes) if swapped_bboxes else None
 
-                restored_face = None
+                IOU_THRESHOLD = 0.5
 
                 for idx, cropped_face in enumerate(self.face_helper.cropped_faces):
 
-                    # if ".pth" in face_restore_model:
-                    cropped_face_t = img2tensor(cropped_face / 255., bgr2rgb=True, float32=True)
-                    normalize(cropped_face_t, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
-                    cropped_face_t = cropped_face_t.unsqueeze(0).to(device)
+                    # определяем bbox текущего лица, который дал детектор внутри FaceRestoreHelper
+                    current_bbox = None
+                    if hasattr(self.face_helper, 'det_faces') and len(self.face_helper.det_faces) > idx:
+                        det = self.face_helper.det_faces[idx]
+                        # det м.б. [x1,y1,x2,y2,score]
+                        current_bbox = (float(det[0]), float(det[1]), float(det[2]), float(det[3]))
 
-                    try:
+                    # логика: если у нас есть сохранённые bbox — ресторим только если iou с одним из них > порог
+                    do_restore = True
+                    # if self.last_swapped_indices is not None:
+                    #     do_restore = idx in self.last_swapped_indices
+                    if swapped_bboxes and self.restore_swapped_only:
+                        do_restore = False
+                        if current_bbox is not None:
+                            for s_idx, sbox in enumerate(swapped_bboxes):
+                                if used_swapped is not None and used_swapped[s_idx]:
+                                    continue
+                                if _iou(current_bbox, sbox) >= IOU_THRESHOLD:
+                                    cx1 = (current_bbox[0] + current_bbox[2]) / 2
+                                    cy1 = (current_bbox[1] + current_bbox[3]) / 2
+                                    cx2 = (sbox[0] + sbox[2]) / 2
+                                    cy2 = (sbox[1] + sbox[3]) / 2
+                                    if abs(cx1 - cx2) < (current_bbox[2] - current_bbox[0]) * 0.25:
+                                        if abs(cy1 - cy2) < (current_bbox[3] - current_bbox[1]) * 0.25:
+                                            do_restore = True
+                                    # do_restore = True
+                                    if used_swapped is not None:
+                                        used_swapped[s_idx] = True
+                                    break
+                    
+                    if do_restore:
+                    
+                        # if ".pth" in face_restore_model:
+                        cropped_face_t = img2tensor(cropped_face / 255., bgr2rgb=True, float32=True)
+                        normalize(cropped_face_t, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
+                        cropped_face_t = cropped_face_t.unsqueeze(0).to(device)
 
-                        with torch.no_grad():
+                        try:
 
-                            if ".onnx" in face_restore_model: # ONNX models
+                            with torch.no_grad():
 
-                                for ort_session_input in ort_session.get_inputs():
-                                    if ort_session_input.name == "input":
-                                        cropped_face_prep = prepare_cropped_face(cropped_face)
-                                        ort_session_inputs[ort_session_input.name] = cropped_face_prep
-                                    if ort_session_input.name == "weight":
-                                        weight = np.array([ 1 ], dtype = np.double)
-                                        ort_session_inputs[ort_session_input.name] = weight
+                                if ".onnx" in face_restore_model: # ONNX models
 
-                                output = ort_session.run(None, ort_session_inputs)[0][0]
-                                restored_face = normalize_cropped_face(output)
+                                    for ort_session_input in ort_session.get_inputs():
+                                        if ort_session_input.name == "input":
+                                            cropped_face_prep = prepare_cropped_face(cropped_face)
+                                            ort_session_inputs[ort_session_input.name] = cropped_face_prep
+                                        if ort_session_input.name == "weight":
+                                            weight = np.array([ 1 ], dtype = np.double)
+                                            ort_session_inputs[ort_session_input.name] = weight
 
-                            else: # PTH models
+                                    output = ort_session.run(None, ort_session_inputs)[0][0]
+                                    restored_face = normalize_cropped_face(output)
 
-                                output = facerestore_model(cropped_face_t, w=codeformer_weight)[0] if "codeformer" in face_restore_model.lower() else facerestore_model(cropped_face_t)[0]
-                                restored_face = tensor2img(output, rgb2bgr=True, min_max=(-1, 1))
+                                else: # PTH models
 
-                        del output
-                        torch.cuda.empty_cache()
+                                    output = facerestore_model(cropped_face_t, w=codeformer_weight)[0] if "codeformer" in face_restore_model.lower() else facerestore_model(cropped_face_t)[0]
+                                    restored_face = tensor2img(output, rgb2bgr=True, min_max=(-1, 1))
 
-                    except Exception as error:
+                            del output
+                            torch.cuda.empty_cache()
 
-                        print(f"\tFailed inference: {error}", file=sys.stderr)
-                        restored_face = tensor2img(cropped_face_t, rgb2bgr=True, min_max=(-1, 1))
+                        except Exception as error:
 
+                            print(f"\tFailed inference: {error}", file=sys.stderr)
+                            # restored_face = tensor2img(cropped_face_t, rgb2bgr=True, min_max=(-1, 1))
+                            restored_face = cropped_face.copy()
+                        
+                    else:
+                        restored_face = cropped_face.copy()
+                    
                     if face_restore_visibility < 1:
                         restored_face = cropped_face * (1 - face_restore_visibility) + restored_face * face_restore_visibility
 
                     restored_face = restored_face.astype("uint8")
                     self.face_helper.add_restored_face(restored_face)
-
+                
                 self.face_helper.get_inverse_affine(None)
 
                 restored_img = self.face_helper.paste_faces_to_input_image()
@@ -327,8 +387,11 @@ class reactor:
 
             progress_bar_reset(pbar)
 
+        self.last_swapped_bboxes = None
+        
         return result
-    
+
+
     def execute(self, enabled, input_image, swap_model, detect_gender_source, detect_gender_input, source_faces_index, input_faces_index, console_log_level, face_restore_model,face_restore_visibility, codeformer_weight, facedetection, source_image=None, face_model=None, faces_order=None, face_boost=None):
 
         device = model_management.get_torch_device()
@@ -359,7 +422,7 @@ class reactor:
 
         if face_model == "none":
             face_model = None
-        
+
         script = FaceSwapScript()
         pil_images = batch_tensor_to_pil(input_image)
 
@@ -367,7 +430,7 @@ class reactor:
             source = tensor_to_pil(source_image)
         else:
             source = None
-        p = StableDiffusionProcessingImg2Img(pil_images)
+        p = ProcessingImg2Img(pil_images)
         script.process(
             p=p,
             img=source,
@@ -389,6 +452,8 @@ class reactor:
             interpolation=self.interpolation,
         )
         result = batched_pil_to_tensor(p.init_images)
+        if len(p.bbox) > 0:
+                self.last_swapped_bboxes = p.bbox
         original_image = input_image
 
         if face_model is None:
@@ -409,7 +474,7 @@ class ReActorPlusOpt:
         return {
             "required": {
                 "enabled": ("BOOLEAN", {"default": True, "label_off": "OFF", "label_on": "ON"}),
-                "input_image": ("IMAGE",),               
+                "input_image": ("IMAGE",),
                 "swap_model": (list(model_names().keys()),),
                 "facedetection": (["retinaface_resnet50", "retinaface_mobile0.25", "YOLOv5l", "YOLOv5n"],),
                 "face_restore_model": (get_model_names(get_restorers),),
@@ -444,7 +509,7 @@ class ReActorPlusOpt:
         self.interpolation = "Bicubic"
         self.boost_model_visibility = 1
         self.boost_cf_weight = 0.5
-    
+
     def execute(self, enabled, input_image, swap_model, facedetection, face_restore_model, face_restore_visibility, codeformer_weight, source_image=None, face_model=None, options=None, face_boost=None):
 
         if options is not None:
@@ -454,13 +519,14 @@ class ReActorPlusOpt:
             self.detect_gender_source = options["detect_gender_source"]
             self.input_faces_index = options["input_faces_index"]
             self.source_faces_index = options["source_faces_index"]
-        
+            self.restore_swapped_only = options["restore_swapped_only"]
+
         if face_boost is not None:
             self.face_boost_enabled = face_boost["enabled"]
             self.restore = face_boost["restore_with_main_after"]
         else:
             self.face_boost_enabled = False
-        
+
         result = reactor.execute(
             self,enabled,input_image,swap_model,self.detect_gender_source,self.detect_gender_input,self.source_faces_index,self.input_faces_index,self.console_log_level,face_restore_model,face_restore_visibility,codeformer_weight,facedetection,source_image,face_model,self.faces_order, face_boost=face_boost
         )
@@ -476,20 +542,22 @@ class LoadFaceModel:
                 "face_model": (get_model_names(get_facemodels),),
             }
         }
-    
-    RETURN_TYPES = ("FACE_MODEL",)
+
+    RETURN_TYPES = ("FACE_MODEL","STRING")
+    RETURN_NAMES = ("FACE_MODEL","FACE_MODEL_NAME")
     FUNCTION = "load_model"
     CATEGORY = "🌌 ReActor"
 
     def load_model(self, face_model):
         self.face_model = face_model
+        face_model = face_model.split(".safetensors")[0] if ".safetensors" in face_model else face_model
         self.face_models_path = FACE_MODELS_PATH
         if self.face_model != "none":
             face_model_path = os.path.join(self.face_models_path, self.face_model)
             out = load_face_model(face_model_path)
         else:
             out = None
-        return (out, )
+        return (out,face_model)
 
 
 class ReActorWeight:
@@ -595,7 +663,7 @@ class ReActorWeight:
 class BuildFaceModel:
     def __init__(self):
         self.output_dir = FACE_MODELS_PATH
-    
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -633,14 +701,14 @@ class BuildFaceModel:
             face_model = analyze_faces(image, det_size_half)
             if face_model is not None and len(face_model) > 0:
                 print("...........................................................", end=" ")
-        
+
         if face_model is not None and len(face_model) > 0:
             return face_model[0]
         else:
             no_face_msg = "No face found, please try another image"
             # logger.error(no_face_msg)
             return no_face_msg
-    
+
     def blend_faces(self, save_mode, send_only, face_model_name, compute_method, images=None, face_models=None):
         global BLENDED_FACE_MODEL
         blended_face: Face = BLENDED_FACE_MODEL
@@ -671,7 +739,7 @@ class BuildFaceModel:
                         print(f"{int(((i+1)/n)*100)}%")
                     faces.append(face)
                     embeddings.append(face.embedding)
-            
+
             elif face_models is not None:
 
                 n = len(face_models)
@@ -777,7 +845,7 @@ class RestoreFace:
     def INPUT_TYPES(s):
         return {
             "required": {
-                "image": ("IMAGE",),               
+                "image": ("IMAGE",),
                 "facedetection": (["retinaface_resnet50", "retinaface_mobile0.25", "YOLOv5l", "YOLOv5n"],),
                 "model": (get_model_names(get_restorers),),
                 "visibility": ("FLOAT", {"default": 1, "min": 0.0, "max": 1, "step": 0.05}),
@@ -789,12 +857,273 @@ class RestoreFace:
     FUNCTION = "execute"
     CATEGORY = "🌌 ReActor"
 
-    # def __init__(self):
-    #     self.face_helper = None
-    #     self.face_size = 512
-
     def execute(self, image, model, visibility, codeformer_weight, facedetection):
-        result = reactor.restore_face(self,image,model,visibility,codeformer_weight,facedetection)
+        result = reactor.restore_face(
+            self, image, model, visibility, codeformer_weight, facedetection
+        )
+        return (result,)
+
+
+class RestoreFaceAdvanced:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "facedetection": (["retinaface_resnet50", "retinaface_mobile0.25", "YOLOv5l", "YOLOv5n"],),
+                "model": (get_model_names(get_restorers),),
+                "visibility": ("FLOAT", {"default": 1, "min": 0.0, "max": 1, "step": 0.05}),
+                "codeformer_weight": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1, "step": 0.05}),
+                "face_selection": (["all", "filter", "largest"],{"default": "all"}),
+            },
+            "optional": {
+                "sort_by": (["area", "x_position", "y_position", "detection_confidence"],{"default": "area"}),
+                "reverse_order": ("BOOLEAN", {"default": False}),
+                "take_start": ("INT", {"default": 0, "min": 0, "max": 100, "step": 1}),
+                "take_count": ("INT", {"default": 1, "min": 1, "max": 100, "step": 1}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "execute"
+    CATEGORY = "🌌 ReActor"
+
+    def execute(
+            self, image, model, visibility, codeformer_weight, facedetection, face_selection, sort_by="area", reverse_order=False, take_start=0, take_count=1
+        ):
+
+        min_x_position=0.0
+        max_x_position=1.0
+        min_y_position=0.0
+        max_y_position=1.0
+
+        result = image
+
+        face_restore_model = model
+
+        if face_restore_model != "none" and not model_management.processing_interrupted():
+
+            global FACE_SIZE, FACE_HELPER
+
+            self.face_helper = FACE_HELPER
+
+            faceSize = 512
+            if "1024" in face_restore_model.lower():
+                faceSize = 1024
+            elif "2048" in face_restore_model.lower():
+                faceSize = 2048
+
+            logger.status(f"Restoring with {face_restore_model} | Face Size is set to {faceSize}")
+
+            model_path = folder_paths.get_full_path("facerestore_models", face_restore_model)
+
+            device = model_management.get_torch_device()
+
+            if "codeformer" in face_restore_model.lower():
+
+                codeformer_net = ARCH_REGISTRY.get("CodeFormer")(
+                    dim_embd=512,
+                    codebook_size=1024,
+                    n_head=8,
+                    n_layers=9,
+                    connect_list=["32", "64", "128", "256"],
+                ).to(device)
+                checkpoint = torch.load(model_path)["params_ema"]
+                codeformer_net.load_state_dict(checkpoint)
+                facerestore_model = codeformer_net.eval()
+
+            elif ".onnx" in face_restore_model:
+
+                ort_session = set_ort_session(model_path, providers=providers)
+                ort_session_inputs = {}
+                facerestore_model = ort_session
+
+            else:
+
+                sd = comfy.utils.load_torch_file(model_path, safe_load=True)
+                facerestore_model = model_loading.load_state_dict(sd).eval()
+                facerestore_model.to(device)
+
+            if faceSize != FACE_SIZE or self.face_helper is None:
+                self.face_helper = FaceRestoreHelper(1, face_size=faceSize, crop_ratio=(1, 1), det_model=facedetection, save_ext='png', use_parse=True, device=device)
+                FACE_SIZE = faceSize
+                FACE_HELPER = self.face_helper
+
+            image_np = 255. * result.cpu().numpy()
+
+            total_images = image_np.shape[0]
+
+            out_images = []
+            
+            pbar = progress_bar(total_images)
+
+            for i in range(total_images):
+
+                cur_image_np = image_np[i,:, :, ::-1]
+
+                original_resolution = cur_image_np.shape[0:2]
+
+                if facerestore_model is None or self.face_helper is None:
+                    return result
+
+                self.face_helper.clean_all()
+                self.face_helper.read_image(cur_image_np)
+                self.face_helper.get_face_landmarks_5(only_center_face=False, resize=640, eye_dist_threshold=5)
+                self.face_helper.align_warp_face()
+
+                # Face-Filter Mode
+
+                # Фильтрация лиц
+                if face_selection != "all" and self.face_helper.cropped_faces:
+                    # Собираем информацию о лицах для фильтрации
+                    face_info = []
+                    img_height, img_width = cur_image_np.shape[0:2]
+                    
+                    for j, face in enumerate(self.face_helper.cropped_faces):
+                        # Используем центр лица вместо левого верхнего угла
+                        if hasattr(self.face_helper, 'det_faces') and len(self.face_helper.det_faces) > j:
+                            bbox = self.face_helper.det_faces[j]
+                            # Вычисляем центр лица для более точного позиционирования
+                            x1 = ((bbox[0] + bbox[2]) / 2) / img_width  # центр x
+                            y1 = ((bbox[1] + bbox[3]) / 2) / img_height  # центр y
+                            area = face.shape[0] * face.shape[1]
+                            confidence = bbox[4] if len(bbox) > 4 else 1.0
+                        else:
+                            # Если информация о bbox недоступна, используем приблизительные данные
+                            area = face.shape[0] * face.shape[1]
+                            x1, y1 = 0.5, 0.5  # центр изображения
+                            confidence = 1.0
+                            
+                        face_info.append({
+                            'index': j,
+                            'area': area,
+                            'x_position': x1,
+                            'y_position': y1,
+                            'detection_confidence': confidence
+                        })
+                    
+                    # Сначала сортируем все лица по выбранному критерию
+                    all_indices = list(range(len(self.face_helper.cropped_faces)))
+                    
+                    # Вывод для x_position и y_position
+                    if sort_by == "y_position":
+                        all_positions = [(idx, face_info[idx]['y_position']) for idx in all_indices]
+                    elif sort_by == "x_position":
+                        all_positions = [(idx, face_info[idx]['x_position']) for idx in all_indices]
+                    
+                    # Сортировка по выбранному критерию
+                    sorted_indices = sorted(
+                        all_indices,
+                        key=lambda idx: face_info[idx][sort_by],
+                        reverse=reverse_order
+                    )
+                    
+                    # Отладочный вывод после сортировки
+                    if sort_by == "y_position":
+                        sorted_positions = [(idx, face_info[idx]['y_position']) for idx in sorted_indices]
+                    elif sort_by == "x_position":
+                        sorted_positions = [(idx, face_info[idx]['x_position']) for idx in sorted_indices]
+                    
+                    # Применяем фильтрацию в зависимости от режима
+                    if face_selection == "filter":
+                        # Фильтрация по координатам
+                        filtered_indices = [
+                            idx for idx in sorted_indices
+                            if min_x_position <= face_info[idx]['x_position'] <= max_x_position and
+                               min_y_position <= face_info[idx]['y_position'] <= max_y_position
+                        ]
+                        
+                        # Выборка по take_start и take_count
+                        selected_indices = filtered_indices[take_start:take_start + take_count]
+                    
+                    elif face_selection == "largest":
+                        # При выборе "largest" просто берем take_count лиц с наибольшей площадью, начиная с take_start
+                        selected_indices = sorted_indices[take_start:take_start + take_count]
+                    
+                    elif face_selection == "index":
+                        # В режиме "index" просто берем лица, начиная с take_start
+                        selected_indices = sorted_indices[take_start:take_start + take_count]
+
+                    if selected_indices:
+                        self.face_helper.cropped_faces = [self.face_helper.cropped_faces[j] for j in selected_indices]
+                        if hasattr(self.face_helper, 'restored_faces'):
+                            self.face_helper.restored_faces = []
+                        if hasattr(self.face_helper, 'affine_matrices'):
+                            self.face_helper.affine_matrices = [self.face_helper.affine_matrices[j] for j in selected_indices]
+                        if hasattr(self.face_helper, 'det_faces'):
+                            self.face_helper.det_faces = [self.face_helper.det_faces[j] for j in selected_indices]
+
+                # Face-Filter Mode END
+                
+                restored_face = None
+
+                for idx, cropped_face in enumerate(self.face_helper.cropped_faces):
+
+                    cropped_face_t = img2tensor(cropped_face / 255., bgr2rgb=True, float32=True)
+                    normalize(cropped_face_t, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
+                    cropped_face_t = cropped_face_t.unsqueeze(0).to(device)
+
+                    try:
+
+                        with torch.no_grad():
+
+                            if ".onnx" in face_restore_model: # ONNX models
+
+                                for ort_session_input in ort_session.get_inputs():
+                                    if ort_session_input.name == "input":
+                                        cropped_face_prep = prepare_cropped_face(cropped_face)
+                                        ort_session_inputs[ort_session_input.name] = cropped_face_prep
+                                    if ort_session_input.name == "weight":
+                                        weight = np.array([ 1 ], dtype = np.double)
+                                        ort_session_inputs[ort_session_input.name] = weight
+
+                                output = ort_session.run(None, ort_session_inputs)[0][0]
+                                restored_face = normalize_cropped_face(output)
+
+                            else: # PTH models
+
+                                output = facerestore_model(cropped_face_t, w=codeformer_weight)[0] if "codeformer" in face_restore_model.lower() else facerestore_model(cropped_face_t)[0]
+                                restored_face = tensor2img(output, rgb2bgr=True, min_max=(-1, 1))
+
+                        del output
+                        torch.cuda.empty_cache()
+
+                    except Exception as error:
+
+                        print(f"\tFailed inference: {error}", file=sys.stderr)
+                        restored_face = cropped_face.copy()
+
+                    if visibility < 1:
+                        restored_face = cropped_face * (1 - visibility) + restored_face * visibility
+
+                    restored_face = restored_face.astype("uint8")
+                    self.face_helper.add_restored_face(restored_face)
+
+                self.face_helper.get_inverse_affine(None)
+
+                restored_img = self.face_helper.paste_faces_to_input_image()
+                restored_img = restored_img[:, :, ::-1]
+
+                if original_resolution != restored_img.shape[0:2]:
+                    restored_img = cv2.resize(restored_img, (0, 0), fx=original_resolution[1]/restored_img.shape[1], fy=original_resolution[0]/restored_img.shape[0], interpolation=cv2.INTER_AREA)
+
+                self.face_helper.clean_all()
+
+                out_images.append(restored_img)
+
+                if state.interrupted or model_management.processing_interrupted():
+                    logger.status("Interrupted by User")
+                    return image
+                
+                pbar.update(1)
+
+            restored_img_np = np.array(out_images).astype(np.float32) / 255.0
+            restored_img_tensor = torch.from_numpy(restored_img_np)
+
+            result = restored_img_tensor
+
+            progress_bar_reset(pbar)
+
         return (result,)
 
 
@@ -806,7 +1135,7 @@ class MaskHelper:
         self.detection_hint = "center-1"
         self._sam_cache = {}
         self._bbox_cache = {}
-    
+
     @classmethod
     def INPUT_TYPES(s):
         bboxs = ["bbox/"+x for x in folder_paths.get_filename_list("ultralytics_bbox")]
@@ -836,7 +1165,7 @@ class MaskHelper:
                 "mask_optional": ("MASK",),
             }
         }
-    
+
     RETURN_TYPES = ("IMAGE","MASK","IMAGE","IMAGE")
     RETURN_NAMES = ("IMAGE","MASK","MASK_PREVIEW","SWAPPED_FACE")
     FUNCTION = "execute"
@@ -845,12 +1174,13 @@ class MaskHelper:
     def execute(self, image, swapped_image, bbox_model_name, bbox_threshold, bbox_dilation, bbox_crop_factor, bbox_drop_size, sam_model_name, sam_dilation, sam_threshold, bbox_expansion, mask_hint_threshold, mask_hint_use_negative, morphology_operation, morphology_distance, blur_radius, sigma_factor, mask_optional=None):
         device = model_management.get_torch_device()
 
-        # images = [image[i:i + 1, ...] for i in range(image.shape[0])]
         # Оптимально перемещаем тензоры
         if isinstance(image, torch.Tensor) and image.device != device:
             image = image.to(device)
 
-        images = image
+        # images = image
+        if isinstance(swapped_image, torch.Tensor) and swapped_image.device != device:
+            swapped_image = swapped_image.to(device)
 
         if mask_optional is not None:
             combined_mask = mask_optional
@@ -909,14 +1239,6 @@ class MaskHelper:
                     mask_hint_threshold, mask_hint_use_negative
                 )
 
-        # # *** MASK TO IMAGE ***:
-        
-        # mask_image = combined_mask.reshape((-1, 1, combined_mask.shape[-2], combined_mask.shape[-1])).movedim(1, -1).expand(-1, -1, -1, 3)
-
-        # # *** MASK MORPH ***:
-
-        # mask_image = core.tensor2mask(mask_image)
-
         # Morph operations
         if morphology_operation == "dilate":
             combined_mask = self.iterative_morphology(combined_mask, morphology_distance, op="dilate")
@@ -926,34 +1248,22 @@ class MaskHelper:
             combined_mask = self.iterative_morphology(self.iterative_morphology(combined_mask, morphology_distance, op="erode"), morphology_distance, op="dilate")
         elif morphology_operation == "close":
             combined_mask = self.iterative_morphology(self.iterative_morphology(combined_mask, morphology_distance, op="dilate"), morphology_distance, op="erode")
-        
-        # # *** MASK BLUR ***:
-        
-        # if len(mask_image.size()) == 3:
-        #     mask_image = mask_image.unsqueeze(3)
-        # Gaussian blur
 
+        # Gaussian blur
         if blur_radius > 0:
             blur = T.GaussianBlur(kernel_size=blur_radius * 2 + 1, sigma=sigma_factor)
             mask_blurred = blur(combined_mask.unsqueeze(1)).squeeze(1)
         else:
             mask_blurred = combined_mask
-        
-        # mask_image = mask_image.permute(0, 3, 1, 2)
-        # kernel_size = blur_radius * 2 + 1
-        # sigma = sigma_factor * (0.6 * blur_radius - 0.3)
-        # mask_image_final = self.gaussian_blur(mask_image, kernel_size, sigma).permute(0, 2, 3, 1)
-        # if mask_image_final.size()[3] == 1:
-        #     mask_image_final = mask_image_final[:, :, :, 0]
 
         # Apply mask to swapped image (basic RGBA composite)
         swapped_image = swapped_image.to(device) if swapped_image.device != device else swapped_image
         swapped_rgba = core.tensor2rgba(swapped_image)
 
         mask_image_final = mask_blurred
-
-        # *** CUT BY MASK ***:
         
+        # *** CUT BY MASK ***:
+    
         if len(swapped_image.shape) < 4:
             C = 1
         else:
@@ -1060,12 +1370,14 @@ class MaskHelper:
         result = image_base.detach().clone()
         face_segment = mask_image_final
         
+        pbar = progress_bar(MB)
+        
         for i in range(0, MB):
             if is_empty[i]:
+                pbar.update(1)
                 continue
             else:
                 image_index = i
-                # source_size = image_to_paste.size()
                 SB, SH, SW, _ = image_to_paste.shape
 
                 # Figure out the desired size
@@ -1109,7 +1421,7 @@ class MaskHelper:
                 pasting_alpha[ymin:ymax, xmin:xmax] = resized_image[0, source_ymin:source_ymax, source_xmin:source_xmax, 3]
 
                 paste_mask = torch.min(pasting_alpha, mask[i]).unsqueeze(2).repeat(1, 1, 4)
-                
+
                 pasting = pasting.to(device) if pasting.device != device else pasting
                 paste_mask = paste_mask.to(device) if paste_mask.device != device else paste_mask
 
@@ -1120,15 +1432,18 @@ class MaskHelper:
                 face_segment[...,3] = mask[i]
 
                 result = rgba2rgb_tensor(result)
-        
-        # return (result,combined_mask,mask_image_final,face_segment,)
+
+                pbar.update(1)
+
         try:
             torch.cuda.empty_cache()
         except:
             pass
 
+        progress_bar_reset(pbar)
+        
         return (result, combined_mask, mask_blurred, face_segment)
-    
+
     def iterative_morphology(self, image, distance, op="dilate"):
         if distance <= 0:
             return image
@@ -1146,7 +1461,7 @@ class ImageDublicator:
     def INPUT_TYPES(s):
         return {
             "required": {
-                "image": ("IMAGE",),               
+                "image": ("IMAGE",),
                 "count": ("INT", {"default": 1, "min": 0}),
             },
         }
@@ -1158,7 +1473,7 @@ class ImageDublicator:
     CATEGORY = "🌌 ReActor"
 
     def execute(self, image, count):
-        images = [image for i in range(count)]        
+        images = [image for i in range(count)]
         return (images,)
 
 
@@ -1176,7 +1491,7 @@ class ImageRGBA2RGB:
     CATEGORY = "🌌 ReActor"
 
     def execute(self, image):
-        out = rgba2rgb_tensor(image)       
+        out = rgba2rgb_tensor(image)
         return (out,)
 
 
@@ -1185,7 +1500,7 @@ class MakeFaceModelBatch:
     def INPUT_TYPES(s):
         return {
             "required": {
-                "face_model1": ("FACE_MODEL",), 
+                "face_model1": ("FACE_MODEL",),
             },
             "optional": {
                 "face_model2": ("FACE_MODEL",),
@@ -1238,7 +1553,7 @@ class ReActorOptions:
     FUNCTION = "execute"
     CATEGORY = "🌌 ReActor"
 
-    def execute(self,input_faces_order, input_faces_index, detect_gender_input, source_faces_order, source_faces_index, detect_gender_source, console_log_level):
+    def execute(self,input_faces_order, input_faces_index, detect_gender_input, source_faces_order, source_faces_index, detect_gender_source, console_log_level, restore_swapped_only):
         options: dict = {
             "input_faces_order": input_faces_order,
             "input_faces_index": input_faces_index,
@@ -1247,6 +1562,7 @@ class ReActorOptions:
             "source_faces_index": source_faces_index,
             "detect_gender_source": detect_gender_source,
             "console_log_level": console_log_level,
+            "restore_swapped_only": restore_swapped_only,
         }
         return (options, )
 
@@ -1279,7 +1595,7 @@ class ReActorFaceBoost:
             "restore_with_main_after": restore_with_main_after,
         }
         return (face_boost, )
-    
+
 class ReActorUnload:
     @classmethod
     def INPUT_TYPES(s):
@@ -1313,6 +1629,7 @@ NODE_CLASS_MAPPINGS = {
     "ReActorMakeFaceModelBatch": MakeFaceModelBatch,
     # --- Additional Nodes ---
     "ReActorRestoreFace": RestoreFace,
+    "ReActorRestoreFaceAdvanced": RestoreFaceAdvanced,
     "ReActorImageDublicator": ImageDublicator,
     "ImageRGBA2RGB": ImageRGBA2RGB,
     "ReActorUnload": ReActorUnload,
@@ -1333,6 +1650,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ReActorMakeFaceModelBatch": "Make Face Model Batch 🌌 ReActor",
     # --- Additional Nodes ---
     "ReActorRestoreFace": "Restore Face 🌌 ReActor",
+    "ReActorRestoreFaceAdvanced": "Restore Face Advanced 🌌 ReActor",
     "ReActorImageDublicator": "Image Dublicator (List) 🌌 ReActor",
     "ImageRGBA2RGB": "Convert RGBA to RGB 🌌 ReActor",
     "ReActorUnload": "Unload ReActor Models 🌌 ReActor",

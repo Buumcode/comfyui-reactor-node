@@ -1,4 +1,4 @@
-class StableDiffusionProcessing:
+class Processing:
 
     def __init__(self, init_imgs):
         self.init_images = init_imgs
@@ -7,7 +7,7 @@ class StableDiffusionProcessing:
         self.extra_generation_params = {}
 
 
-class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
+class ProcessingImg2Img(Processing):
 
     def __init__(self, init_img):
         super().__init__(init_img)
