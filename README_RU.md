@@ -2,7 +2,7 @@
 
   <img src="https://github.com/Gourieff/Assets/raw/main/sd-webui-reactor/ReActor_logo_NEW_RU.png?raw=true" alt="logo" width="180px"/>
 
-  ![Version](https://img.shields.io/badge/версия_нода-0.6.2_alpha2-lightgreen?style=for-the-badge&labelColor=darkgreen)
+  ![Version](https://img.shields.io/badge/версия_нода-0.6.2_alpha3-lightgreen?style=for-the-badge&labelColor=darkgreen)
   
   <!--<sup>
   <font color=brightred>
@@ -55,7 +55,7 @@
 
 ## Что нового в последнем обновлении
 
-### 0.6.2 <sub><sup>ALPHA2</sup></sub>
+### 0.6.2 <sub><sup>ALPHA2, ALPHA3</sup></sub>
 
 - Небольшие, но важные исправления
 
