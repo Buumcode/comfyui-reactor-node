@@ -2,7 +2,7 @@
 
   <img src="https://github.com/Gourieff/Assets/raw/main/sd-webui-reactor/ReActor_logo_NEW_EN.png?raw=true" alt="logo" width="180px"/>
 
-  ![Version](https://img.shields.io/badge/node_version-0.6.2_beta1-green?style=for-the-badge&labelColor=darkgreen)
+  ![Version](https://img.shields.io/badge/node_version-0.7.0_beta1-green?style=for-the-badge&labelColor=darkgreen)
 
   <!--<sup>
   <font color=brightred>
@@ -54,6 +54,40 @@
 <a name="latestupdate">
 
 ## What's new in the latest update
+
+### 0.7.0 <sub><sup>BETA1</sup></sub>
+
+- **New High-Quality Face Mask (HQ Face Mask)** — fixes artifacts around the jaw area caused by the HyperSwap model.
+
+- **Fixed face alignment coordinates** to provide more precise face paste-back during face swapping. This improves face swapping quality and also helps prevent the UNDER-SWAP issue — a situation where the HyperSwap model returns an almost unchanged Target face after swapping, especially when the Source and Target faces are similar.
+
+- **Added the `mouth_offset` feature** to control mouth landmark positions. Adjusting these coordinates affects the geometry of the entire face. This option is available in the Reactor `[OPTIONS]` node.
+
+- **Added `mask_erode` and `mask_transition` options** to control the mask during HyperSwap face swapping. These options work only with HyperSwap models.
+
+  - `mask_erode` effectively cuts off artifacts around the jaw area.
+  - `mask_transition` defines Y-coordinate boundaries (in pixels) within the 256×256 crop. These are the upper and lower boundaries of the transition area between the original HyperSwap mask (used for the upper part of the head) and the custom eroded mask (used for the jaw area).
+  - Keep at least 30 pixels between the upper and lower boundaries.
+  - The transition area is enabled only when `mask_erode` is greater than 0.
+
+- **Added the `face_swapper_weight` option** to control the balance between Source and Target faces. It allows better blending of skin textures and more natural facial expression transitions. Works with HyperSwap and AlphaFace models.
+
+- **Added support for the AlphaFace model.**
+
+  - Download the model [here](https://github.com/Buumcode/facefusion/releases/tag/alphaface-balanced-v1).
+  - Place the file in `ComfyUI/models/alphaface/` and name it `alphaface_256_balanced.onnx`.
+  - This is a specially rebalanced version of the model, providing more flexible blending between Source and Target facial features.
+  - Use the `face_swapper_weight` option in the Reactor `[OPTIONS]` node to control the blending balance.
+  - `face_swapper_weight = 0.5` — the model's default output. Keeping the default value is recommended.
+  - `face_swapper_weight = 0.0` — gives more weight to the Target face.
+  - `face_swapper_weight = 1.0` — gives more weight to the Source face.
+  - This option works only with HyperSwap and AlphaFace models.
+
+- **Fixed the `swap_face_many()` function** — resolved issues affecting multi-image processing.
+
+- **Fixed gender detection** when selecting Source and Target faces.
+
+- **Fixed batch processing in `swap_face_many()`** — corrected the handling of swapped face coordinates to ensure proper Face Restore operation across multiple images.
 
 ### 0.6.2 <sub><sup>BETA1</sup></sub>
 

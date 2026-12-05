@@ -275,44 +275,55 @@ class reactor:
                 # restored_face = None
                 restored_faces = []
                 
-                # берем сохранённые bbox из swap (или None)
-                swapped_bboxes = getattr(self, "last_swapped_bboxes", None)
-                # флаги, чтобы одно сохранённое bbox не совпало с несколькими лицами
+                swapped_bboxes_by_image = getattr(
+                    self, "last_swapped_bboxes_by_image", None
+                )
+
+                if swapped_bboxes_by_image is not None:
+                    swapped_bboxes = (
+                        swapped_bboxes_by_image[i]
+                        if i < len(swapped_bboxes_by_image)
+                        else []
+                    )
+                else:
+                    swapped_bboxes = getattr(self, "last_swapped_bboxes", None)
+
                 used_swapped = [False] * len(swapped_bboxes) if swapped_bboxes else None
 
                 IOU_THRESHOLD = 0.5
 
                 for idx, cropped_face in enumerate(self.face_helper.cropped_faces):
 
-                    # определяем bbox текущего лица, который дал детектор внутри FaceRestoreHelper
+                    # Определяем bbox текущего лица
                     current_bbox = None
                     if hasattr(self.face_helper, 'det_faces') and len(self.face_helper.det_faces) > idx:
                         det = self.face_helper.det_faces[idx]
-                        # det м.б. [x1,y1,x2,y2,score]
                         current_bbox = (float(det[0]), float(det[1]), float(det[2]), float(det[3]))
 
-                    # логика: если у нас есть сохранённые bbox — ресторим только если iou с одним из них > порог
                     do_restore = True
-                    # if self.last_swapped_indices is not None:
-                    #     do_restore = idx in self.last_swapped_indices
-                    if swapped_bboxes and self.restore_swapped_only:
+
+                    if self.restore_swapped_only:
                         do_restore = False
-                        if current_bbox is not None:
+
+                        if swapped_bboxes and current_bbox is not None:
                             for s_idx, sbox in enumerate(swapped_bboxes):
                                 if used_swapped is not None and used_swapped[s_idx]:
                                     continue
+
                                 if _iou(current_bbox, sbox) >= IOU_THRESHOLD:
                                     cx1 = (current_bbox[0] + current_bbox[2]) / 2
                                     cy1 = (current_bbox[1] + current_bbox[3]) / 2
                                     cx2 = (sbox[0] + sbox[2]) / 2
                                     cy2 = (sbox[1] + sbox[3]) / 2
+
                                     if abs(cx1 - cx2) < (current_bbox[2] - current_bbox[0]) * 0.25:
                                         if abs(cy1 - cy2) < (current_bbox[3] - current_bbox[1]) * 0.25:
                                             do_restore = True
-                                    # do_restore = True
-                                    if used_swapped is not None:
-                                        used_swapped[s_idx] = True
-                                    break
+
+                                            if used_swapped is not None:
+                                                used_swapped[s_idx] = True
+
+                                            break
                     
                     if do_restore:
                     
@@ -367,7 +378,11 @@ class reactor:
                 restored_img = restored_img[:, :, ::-1]
 
                 if original_resolution != restored_img.shape[0:2]:
-                    restored_img = cv2.resize(restored_img, (0, 0), fx=original_resolution[1]/restored_img.shape[1], fy=original_resolution[0]/restored_img.shape[0], interpolation=cv2.INTER_AREA)
+                    restored_img = cv2.resize(
+                        restored_img,
+                        (original_resolution[1], original_resolution[0]),
+                        interpolation=cv2.INTER_AREA
+                    )
 
                 self.face_helper.clean_all()
 
@@ -388,11 +403,12 @@ class reactor:
             progress_bar_reset(pbar)
 
         self.last_swapped_bboxes = None
+        self.last_swapped_bboxes_by_image = None
         
         return result
 
 
-    def execute(self, enabled, input_image, swap_model, detect_gender_source, detect_gender_input, source_faces_index, input_faces_index, console_log_level, face_restore_model,face_restore_visibility, codeformer_weight, facedetection, source_image=None, face_model=None, faces_order=None, face_boost=None):
+    def execute(self, enabled, input_image, swap_model, detect_gender_source, detect_gender_input, source_faces_index, input_faces_index, console_log_level, face_restore_model,face_restore_visibility, codeformer_weight, facedetection, source_image=None, face_model=None, faces_order=None, face_boost=None, mouth_offset=0.0, mask_transition_top=130, mask_transition_bottom=160, mask_erode=9, face_swapper_weight=0.5):
 
         device = model_management.get_torch_device()
 
@@ -415,10 +431,10 @@ class reactor:
         apply_patch(console_log_level)
 
         if not enabled:
-            return (input_image,face_model)
+            return (input_image, face_model, input_image)
         elif source_image is None and face_model is None:
             logger.error("Please provide 'source_image' or `face_model`")
-            return (input_image,face_model)
+            return (input_image, face_model, input_image)
 
         if face_model == "none":
             face_model = None
@@ -450,10 +466,24 @@ class reactor:
             face_restore_visibility=self.boost_model_visibility,
             codeformer_weight=self.boost_cf_weight,
             interpolation=self.interpolation,
+            mouth_offset=mouth_offset,
+            face_swapper_weight=face_swapper_weight,
+            mask_transition_top=mask_transition_top,
+            mask_transition_bottom=mask_transition_bottom,
+            mask_erode=mask_erode,
         )
+
         result = batched_pil_to_tensor(p.init_images)
+
+        self.last_swapped_bboxes = []
+        self.last_swapped_bboxes_by_image = None
+
         if len(p.bbox) > 0:
-                self.last_swapped_bboxes = p.bbox
+            self.last_swapped_bboxes = p.bbox
+
+        if hasattr(p, "bboxes_by_image"):
+            self.last_swapped_bboxes_by_image = p.bboxes_by_image
+
         original_image = input_image
 
         if face_model is None:
@@ -510,6 +540,11 @@ class ReActorPlusOpt:
         self.interpolation = "Bicubic"
         self.boost_model_visibility = 1
         self.boost_cf_weight = 0.5
+        self.mouth_offset = 0.0
+        self.face_swapper_weight = 0.5
+        self.mask_transition_top = 130
+        self.mask_transition_bottom = 160
+        self.mask_erode = 9
 
     def execute(self, enabled, input_image, swap_model, facedetection, face_restore_model, face_restore_visibility, codeformer_weight, source_image=None, face_model=None, options=None, face_boost=None):
 
@@ -521,7 +556,11 @@ class ReActorPlusOpt:
             self.input_faces_index = options["input_faces_index"]
             self.source_faces_index = options["source_faces_index"]
             self.restore_swapped_only = options["restore_swapped_only"]
-
+            self.mouth_offset = options.get("mouth_offset", 0.0)
+            self.face_swapper_weight = options.get("face_swapper_weight", 0.5)
+            self.mask_transition_top = options.get("mask_transition_top", 130)
+            self.mask_transition_bottom = options.get("mask_transition_bottom", 160)
+            self.mask_erode = options.get("mask_erode", 9)
         if face_boost is not None:
             self.face_boost_enabled = face_boost["enabled"]
             self.restore = face_boost["restore_with_main_after"]
@@ -529,7 +568,7 @@ class ReActorPlusOpt:
             self.face_boost_enabled = False
 
         result = reactor.execute(
-            self,enabled,input_image,swap_model,self.detect_gender_source,self.detect_gender_input,self.source_faces_index,self.input_faces_index,self.console_log_level,face_restore_model,face_restore_visibility,codeformer_weight,facedetection,source_image,face_model,self.faces_order, face_boost=face_boost
+            self,enabled,input_image,swap_model,self.detect_gender_source,self.detect_gender_input,self.source_faces_index,self.input_faces_index,self.console_log_level,face_restore_model,face_restore_visibility,codeformer_weight,facedetection,source_image,face_model,self.faces_order, face_boost=face_boost, mouth_offset=self.mouth_offset, mask_transition_top=self.mask_transition_top, mask_transition_bottom=self.mask_transition_bottom, mask_erode=self.mask_erode, face_swapper_weight=self.face_swapper_weight
         )
 
         return result
@@ -1548,7 +1587,12 @@ class ReActorOptions:
                 "source_faces_index": ("STRING", {"default": "0"}),
                 "detect_gender_source": (["no","female","male"], {"default": "no"}),
                 "console_log_level": ([0, 1, 2], {"default": 1}),
-                "restore_swapped_only": ("BOOLEAN", {"default": True, "label_off": "no", "label_on": "yes"})
+                "restore_swapped_only": ("BOOLEAN", {"default": True, "label_off": "no", "label_on": "yes"}),
+                "mouth_offset": ("FLOAT", {"default": 0.0, "min": -50.0, "max": 50.0, "step": 1.0}),
+                "face_swapper_weight": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "mask_transition_top": ("INT", {"default": 130, "min": 0, "max": 255, "step": 1}),
+                "mask_transition_bottom": ("INT", {"default": 160, "min": 1, "max": 256, "step": 1}),
+                "mask_erode": ("INT", {"default": 9, "min": 0, "max": 32, "step": 1}),
             }
         }
 
@@ -1556,7 +1600,7 @@ class ReActorOptions:
     FUNCTION = "execute"
     CATEGORY = "🌌 ReActor"
 
-    def execute(self,input_faces_order, input_faces_index, detect_gender_input, source_faces_order, source_faces_index, detect_gender_source, console_log_level, restore_swapped_only):
+    def execute(self, input_faces_order, input_faces_index, detect_gender_input, source_faces_order, source_faces_index, detect_gender_source, console_log_level, restore_swapped_only, mouth_offset, face_swapper_weight, mask_transition_top, mask_transition_bottom, mask_erode):
         options: dict = {
             "input_faces_order": input_faces_order,
             "input_faces_index": input_faces_index,
@@ -1566,6 +1610,11 @@ class ReActorOptions:
             "detect_gender_source": detect_gender_source,
             "console_log_level": console_log_level,
             "restore_swapped_only": restore_swapped_only,
+            "mouth_offset": mouth_offset,
+            "face_swapper_weight": face_swapper_weight,
+            "mask_transition_top": mask_transition_top,
+            "mask_transition_bottom": mask_transition_bottom,
+            "mask_erode": mask_erode,
         }
         return (options, )
 

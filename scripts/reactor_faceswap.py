@@ -27,7 +27,8 @@ def get_models():
     swappers = [
         "insightface",
         "reswapper",
-        "hyperswap"
+        "hyperswap",
+        "alphaface"
     ]
     models_list = []
     for folder in swappers:
@@ -60,6 +61,11 @@ class FaceSwapScript(scripts.Script):
         face_restore_visibility,
         codeformer_weight,
         interpolation,
+        mouth_offset=0.0,
+        face_swapper_weight=0.5,
+        mask_transition_top=130,
+        mask_transition_bottom=160,
+        mask_erode=9,
     ):
         self.enable = enable
         if self.enable:
@@ -76,6 +82,11 @@ class FaceSwapScript(scripts.Script):
             self.face_restore_visibility = face_restore_visibility
             self.codeformer_weight = codeformer_weight
             self.interpolation = interpolation
+            self.mouth_offset = float(mouth_offset)
+            self.face_swapper_weight = float(face_swapper_weight)
+            self.mask_transition_top = int(mask_transition_top)
+            self.mask_transition_bottom = int(mask_transition_bottom)
+            self.mask_erode = int(mask_erode)
             self.source_faces_index = [
                 int(x) for x in source_faces_index.strip(",").split(",") if x.isnumeric()
             ]
@@ -105,8 +116,12 @@ class FaceSwapScript(scripts.Script):
             if isinstance(p, ProcessingImg2Img) and swap_in_source:
                 logger.status(f"Working: source face index %s, target face index %s", self.source_faces_index, self.faces_index)
 
-                if len(p.init_images) == 1:
+#               if "hyperswap" in self.model and swap_in_source:
+#                   logger.status(f"Working: source face index %s, target face index %s, mouth_offset=%s",
+#                         self.source_faces_index, self.faces_index, self.mouth_offset)
 
+                # Передача mouth_offset в swap_face/swap_face_many
+                if len(p.init_images) == 1:
                     result, bbox, swapped_indexes = swap_face(
                         self.source,
                         p.init_images[0],
@@ -122,13 +137,18 @@ class FaceSwapScript(scripts.Script):
                         face_restore_visibility=self.face_restore_visibility,
                         codeformer_weight=self.codeformer_weight,
                         interpolation=self.interpolation,
+                        mouth_offset=self.mouth_offset,
+                        face_swapper_weight=self.face_swapper_weight,
+                        mask_transition_top=self.mask_transition_top,
+                        mask_transition_bottom=self.mask_transition_bottom,
+                        mask_erode=self.mask_erode,
                     )
                     p.init_images[0] = result
                     p.bbox = bbox
                     p.swapped_indexes = swapped_indexes
 
                 elif len(p.init_images) > 1:
-                    result, bbox, swapped_indexes = swap_face_many(
+                    result, bbox, swapped_indexes, bboxes_by_image = swap_face_many(
                         self.source,
                         p.init_images,
                         source_faces_index=self.source_faces_index,
@@ -143,9 +163,15 @@ class FaceSwapScript(scripts.Script):
                         face_restore_visibility=self.face_restore_visibility,
                         codeformer_weight=self.codeformer_weight,
                         interpolation=self.interpolation,
+                        mouth_offset=self.mouth_offset,
+                        face_swapper_weight=self.face_swapper_weight,
+                        mask_transition_top=self.mask_transition_top,
+                        mask_transition_bottom=self.mask_transition_bottom,
+                        mask_erode=self.mask_erode,
                     )
                     p.init_images = result
                     p.bbox = bbox
                     p.swapped_indexes = swapped_indexes
+                    p.bboxes_by_image = bboxes_by_image
 
                 logger.status("--Done!--")
