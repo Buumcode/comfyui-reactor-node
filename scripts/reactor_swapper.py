@@ -431,10 +431,32 @@ def paste_back(
         erode_px=mask_erode
     )
 
-    # Сохраняем гибридную маску до warpAffine
-#   cv2.imwrite(
-#       "debug_mask_hybrid.png",
-#       (mask * 255).astype(np.uint8)
+    # Убираем остаточную альфу по внешнему периметру
+    mask[0, :] = 0.0
+    mask[-1, :] = 0.0
+    mask[:, 0] = 0.0
+    mask[:, -1] = 0.0
+
+#   for name, debug_mask in [
+#       ("Raw", original_mask),
+#       ("Eroded", eroded_mask),
+#       ("Hybrid", mask)
+#   ]:
+#       logger.info(
+#           f"{name} mask perimeter: "
+#           f"top={debug_mask[0, :].min():.4f}..{debug_mask[0, :].max():.4f}, "
+#           f"bottom={debug_mask[-1, :].min():.4f}..{debug_mask[-1, :].max():.4f}, "
+#           f"left={debug_mask[:, 0].min():.4f}..{debug_mask[:, 0].max():.4f}, "
+#           f"right={debug_mask[:, -1].min():.4f}..{debug_mask[:, -1].max():.4f}"
+#       )
+
+    # Диагностика значений маски по периметру
+#   logger.info(
+#       f"Hybrid mask: "
+#       f"top={mask[0, :].min():.4f}..{mask[0, :].max():.4f}, "
+#       f"bottom={mask[-1, :].min():.4f}..{mask[-1, :].max():.4f}, "
+#       f"left={mask[:, 0].min():.4f}..{mask[:, 0].max():.4f}, "
+#       f"right={mask[:, -1].min():.4f}..{mask[:, -1].max():.4f}"
 #   )
 
     # 4. Преобразуем маску в трехканальную

@@ -34,9 +34,7 @@
 
 </div>
 
-### The Fast and Simple Face Swap Extension Node for ComfyUI, based on [blocked ReActor](https://web.archive.org/web/20241230084620/https://github.com/Gourieff/comfyui-reactor-node) (RIP Bro)
-
-> This Node goes without NSFW filter (uncensored, use it on your own [responsibility](#disclaimer)) 
+### The Fast and Simple Face Swap Extension Node for ComfyUI.
 
 <div align="center">
 
