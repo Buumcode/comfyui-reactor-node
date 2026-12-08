@@ -320,6 +320,12 @@ def create_alphaface_box_mask(crop_size=256, face_mask_blur=0.3):
             (0, 0),
             blur_amount * 0.25
         )
+        
+    # Сохраняем маску для визуализации
+#   cv2.imwrite(
+#       "debug_box_mask.png",
+#       (mask * 255).astype(np.uint8)
+#   )        
 
     return mask
 
@@ -385,7 +391,8 @@ def paste_back(
     crop_size=256,
     mask_transition_top=130,
     mask_transition_bottom=160,
-    mask_erode=9
+    mask_erode=9,
+    hyperswap_occlusion_mask=False
 ):
 
     # 1. Подготовка исходной анатомической маски HyperSwap
@@ -397,67 +404,33 @@ def paste_back(
     )
     original_mask = np.clip(original_mask, 0.0, 1.0)
 
-    # Сохраняем визуализацию исходной маски
-#   cv2.imwrite(
-#       "debug_mask_original.png",
-#       (original_mask * 255).astype(np.uint8)
-#   )
+    # 2. По дефолту используем Box mask аналогично с AlphaFace
+    if hyperswap_occlusion_mask:
 
-    # 2. Эрозия с пользовательским значением
-    eroded_mask = erode_hyperswap_mask(
-        original_mask,
-        erode_px=mask_erode
-    )
+        # Hybrid mask
+        eroded_mask = erode_hyperswap_mask(
+            original_mask,
+            erode_px=mask_erode
+        )
 
-    # Сохраняем визуализацию маски после erosion
-#   cv2.imwrite(
-#       "debug_mask_eroded.png",
-#       (eroded_mask * 255).astype(np.uint8)
-#   )
+        mask = blend_hyperswap_masks(
+            original_mask,
+            eroded_mask,
+            transition_top=mask_transition_top,
+            transition_bottom=mask_transition_bottom,
+            erode_px=mask_erode
+        )
 
-#   logger.info(
-#       f"HyperSwap mask parameters: "
-#       f"top={mask_transition_top}, "
-#       f"bottom={mask_transition_bottom}, "
-#       f"erode={mask_erode}"
-#   )
+        # 3. Убираем остаточную альфу по внешнему периметру маски
+        mask[0, :] = 0.0
+        mask[-1, :] = 0.0
+        mask[:, 0] = 0.0
+        mask[:, -1] = 0.0
 
-    # 3. Создание гибридной маски
-    mask = blend_hyperswap_masks(
-        original_mask,
-        eroded_mask,
-        transition_top=mask_transition_top,
-        transition_bottom=mask_transition_bottom,
-        erode_px=mask_erode
-    )
+    else:
 
-    # Убираем остаточную альфу по внешнему периметру
-    mask[0, :] = 0.0
-    mask[-1, :] = 0.0
-    mask[:, 0] = 0.0
-    mask[:, -1] = 0.0
-
-#   for name, debug_mask in [
-#       ("Raw", original_mask),
-#       ("Eroded", eroded_mask),
-#       ("Hybrid", mask)
-#   ]:
-#       logger.info(
-#           f"{name} mask perimeter: "
-#           f"top={debug_mask[0, :].min():.4f}..{debug_mask[0, :].max():.4f}, "
-#           f"bottom={debug_mask[-1, :].min():.4f}..{debug_mask[-1, :].max():.4f}, "
-#           f"left={debug_mask[:, 0].min():.4f}..{debug_mask[:, 0].max():.4f}, "
-#           f"right={debug_mask[:, -1].min():.4f}..{debug_mask[:, -1].max():.4f}"
-#       )
-
-    # Диагностика значений маски по периметру
-#   logger.info(
-#       f"Hybrid mask: "
-#       f"top={mask[0, :].min():.4f}..{mask[0, :].max():.4f}, "
-#       f"bottom={mask[-1, :].min():.4f}..{mask[-1, :].max():.4f}, "
-#       f"left={mask[:, 0].min():.4f}..{mask[:, 0].max():.4f}, "
-#       f"right={mask[:, -1].min():.4f}..{mask[:, -1].max():.4f}"
-#   )
+        # Standard Box mask — такая же, как у AlphaFace
+        mask = create_alphaface_box_mask(crop_size)
 
     # 4. Преобразуем маску в трехканальную
     mask_3c = np.stack([mask] * 3, axis=2)
@@ -893,6 +866,7 @@ def swap_face(
     mask_transition_bottom: int = 160,
     mask_erode: int = 9,
     face_swapper_weight: float = 0.5,
+    hyperswap_occlusion_mask: bool = False,
 ):
     # >>>>> FORCE DEBUG ENABLE: Forcing the DEBUG level <<<<<
 #   if logger.getEffectiveLevel() != logging.DEBUG:
@@ -1079,7 +1053,8 @@ def swap_face(
                                         crop_size=256,
                                         mask_transition_top=mask_transition_top,
                                         mask_transition_bottom=mask_transition_bottom,
-                                        mask_erode=mask_erode
+                                        mask_erode=mask_erode,
+                                        hyperswap_occlusion_mask=hyperswap_occlusion_mask,
                                     )
                                     swap_success = True
 
@@ -1145,6 +1120,7 @@ def swap_face_many(
     mask_transition_bottom: int = 160,
     mask_erode: int = 9,
     face_swapper_weight: float = 0.5,
+    hyperswap_occlusion_mask: bool = False,
 ):
     global SOURCE_FACES, SOURCE_IMAGE_HASH, TARGET_FACES, TARGET_IMAGE_HASH, TARGET_FACES_LIST, TARGET_IMAGE_LIST_HASH
     result_images = target_imgs
@@ -1421,7 +1397,8 @@ def swap_face_many(
                                             crop_size=256,
                                             mask_transition_top=mask_transition_top,
                                             mask_transition_bottom=mask_transition_bottom,
-                                            mask_erode=mask_erode
+                                            mask_erode=mask_erode,
+                                            hyperswap_occlusion_mask=hyperswap_occlusion_mask,
                                         )
                                         swap_success = True
 

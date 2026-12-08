@@ -63,6 +63,7 @@ class FaceSwapScript(scripts.Script):
         interpolation,
         mouth_offset=0.0,
         face_swapper_weight=0.5,
+        hyperswap_occlusion_mask=False,
         mask_transition_top=130,
         mask_transition_bottom=160,
         mask_erode=9,
@@ -84,6 +85,7 @@ class FaceSwapScript(scripts.Script):
             self.interpolation = interpolation
             self.mouth_offset = float(mouth_offset)
             self.face_swapper_weight = float(face_swapper_weight)
+            self.hyperswap_occlusion_mask = bool(hyperswap_occlusion_mask)
             self.mask_transition_top = int(mask_transition_top)
             self.mask_transition_bottom = int(mask_transition_bottom)
             self.mask_erode = int(mask_erode)
@@ -139,6 +141,7 @@ class FaceSwapScript(scripts.Script):
                         interpolation=self.interpolation,
                         mouth_offset=self.mouth_offset,
                         face_swapper_weight=self.face_swapper_weight,
+                        hyperswap_occlusion_mask=self.hyperswap_occlusion_mask,
                         mask_transition_top=self.mask_transition_top,
                         mask_transition_bottom=self.mask_transition_bottom,
                         mask_erode=self.mask_erode,
@@ -165,6 +168,7 @@ class FaceSwapScript(scripts.Script):
                         interpolation=self.interpolation,
                         mouth_offset=self.mouth_offset,
                         face_swapper_weight=self.face_swapper_weight,
+                        hyperswap_occlusion_mask=self.hyperswap_occlusion_mask,
                         mask_transition_top=self.mask_transition_top,
                         mask_transition_bottom=self.mask_transition_bottom,
                         mask_erode=self.mask_erode,

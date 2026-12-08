@@ -408,7 +408,7 @@ class reactor:
         return result
 
 
-    def execute(self, enabled, input_image, swap_model, detect_gender_source, detect_gender_input, source_faces_index, input_faces_index, console_log_level, face_restore_model,face_restore_visibility, codeformer_weight, facedetection, source_image=None, face_model=None, faces_order=None, face_boost=None, mouth_offset=0.0, mask_transition_top=130, mask_transition_bottom=160, mask_erode=9, face_swapper_weight=0.5):
+    def execute(self, enabled, input_image, swap_model, detect_gender_source, detect_gender_input, source_faces_index, input_faces_index, console_log_level, face_restore_model,face_restore_visibility, codeformer_weight, facedetection, hyperswap_occlusion_mask, source_image=None, face_model=None, faces_order=None, face_boost=None, mouth_offset=0.0, face_swapper_weight=0.5, mask_transition_top=130, mask_transition_bottom=160, mask_erode=9):
 
         device = model_management.get_torch_device()
 
@@ -468,6 +468,7 @@ class reactor:
             interpolation=self.interpolation,
             mouth_offset=mouth_offset,
             face_swapper_weight=face_swapper_weight,
+            hyperswap_occlusion_mask=hyperswap_occlusion_mask,
             mask_transition_top=mask_transition_top,
             mask_transition_bottom=mask_transition_bottom,
             mask_erode=mask_erode,
@@ -542,6 +543,7 @@ class ReActorPlusOpt:
         self.boost_cf_weight = 0.5
         self.mouth_offset = 0.0
         self.face_swapper_weight = 0.5
+        self.hyperswap_occlusion_mask = False
         self.mask_transition_top = 130
         self.mask_transition_bottom = 160
         self.mask_erode = 9
@@ -558,6 +560,7 @@ class ReActorPlusOpt:
             self.restore_swapped_only = options["restore_swapped_only"]
             self.mouth_offset = options.get("mouth_offset", 0.0)
             self.face_swapper_weight = options.get("face_swapper_weight", 0.5)
+            self.hyperswap_occlusion_mask = options.get("hyperswap_occlusion_mask", False)
             self.mask_transition_top = options.get("mask_transition_top", 130)
             self.mask_transition_bottom = options.get("mask_transition_bottom", 160)
             self.mask_erode = options.get("mask_erode", 9)
@@ -568,7 +571,20 @@ class ReActorPlusOpt:
             self.face_boost_enabled = False
 
         result = reactor.execute(
-            self,enabled,input_image,swap_model,self.detect_gender_source,self.detect_gender_input,self.source_faces_index,self.input_faces_index,self.console_log_level,face_restore_model,face_restore_visibility,codeformer_weight,facedetection,source_image,face_model,self.faces_order, face_boost=face_boost, mouth_offset=self.mouth_offset, mask_transition_top=self.mask_transition_top, mask_transition_bottom=self.mask_transition_bottom, mask_erode=self.mask_erode, face_swapper_weight=self.face_swapper_weight
+            self, enabled, input_image, swap_model,
+            self.detect_gender_source, self.detect_gender_input,
+            self.source_faces_index, self.input_faces_index,
+            self.console_log_level, face_restore_model,
+            face_restore_visibility, codeformer_weight,
+            facedetection,
+            self.hyperswap_occlusion_mask,  # <-- добавили
+            source_image, face_model, self.faces_order,
+            face_boost=face_boost,
+            mouth_offset=self.mouth_offset,
+            mask_transition_top=self.mask_transition_top,
+            mask_transition_bottom=self.mask_transition_bottom,
+            mask_erode=self.mask_erode,
+            face_swapper_weight=self.face_swapper_weight
         )
 
         return result
@@ -1590,6 +1606,7 @@ class ReActorOptions:
                 "restore_swapped_only": ("BOOLEAN", {"default": True, "label_off": "no", "label_on": "yes"}),
                 "mouth_offset": ("FLOAT", {"default": 0.0, "min": -50.0, "max": 50.0, "step": 1.0}),
                 "face_swapper_weight": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "hyperswap_occlusion_mask": ("BOOLEAN", {"default": False, "label_off": "no", "label_on": "yes"}),
                 "mask_transition_top": ("INT", {"default": 130, "min": 0, "max": 255, "step": 1}),
                 "mask_transition_bottom": ("INT", {"default": 160, "min": 1, "max": 256, "step": 1}),
                 "mask_erode": ("INT", {"default": 9, "min": 0, "max": 32, "step": 1}),
@@ -1600,7 +1617,7 @@ class ReActorOptions:
     FUNCTION = "execute"
     CATEGORY = "🌌 ReActor"
 
-    def execute(self, input_faces_order, input_faces_index, detect_gender_input, source_faces_order, source_faces_index, detect_gender_source, console_log_level, restore_swapped_only, mouth_offset, face_swapper_weight, mask_transition_top, mask_transition_bottom, mask_erode):
+    def execute(self, input_faces_order, input_faces_index, detect_gender_input, source_faces_order, source_faces_index, detect_gender_source, console_log_level, restore_swapped_only, mouth_offset, face_swapper_weight, hyperswap_occlusion_mask, mask_transition_top, mask_transition_bottom, mask_erode):
         options: dict = {
             "input_faces_order": input_faces_order,
             "input_faces_index": input_faces_index,
@@ -1612,6 +1629,7 @@ class ReActorOptions:
             "restore_swapped_only": restore_swapped_only,
             "mouth_offset": mouth_offset,
             "face_swapper_weight": face_swapper_weight,
+            "hyperswap_occlusion_mask": hyperswap_occlusion_mask,
             "mask_transition_top": mask_transition_top,
             "mask_transition_bottom": mask_transition_bottom,
             "mask_erode": mask_erode,
